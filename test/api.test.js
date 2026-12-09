@@ -53,3 +53,62 @@ test('HTTP API healthz, dashboard, item creation, and security headers work', as
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('HTTP owner search (/api/search) and direct found-item claim (/api/found/:id/claim) flow', async () => {
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const searchRes = await fetch(`${baseUrl}/api/search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: 'Navy Sony Earbuds Case',
+        description: 'Wireless navy blue earbuds charging case lost in library',
+        locationName: 'NIAT Library 2nd Floor',
+        lat: 17.4435,
+        lng: 78.3772,
+        eventTime: new Date().toISOString()
+      })
+    });
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assert.ok(searchData.results.length >= 1);
+    assert.equal(searchData.results[0].foundItem.id, 'item_demo_found_earbuds');
+
+    const claimRes = await fetch(`${baseUrl}/api/found/item_demo_found_earbuds/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ claimDescription: 'Lost my navy Sony earbuds with star sticker' })
+    });
+    assert.equal(claimRes.status, 200);
+    const { match } = await claimRes.json();
+    assert.equal(match.questions.length, 3);
+
+    const verifyRes = await fetch(`${baseUrl}/api/matches/${match.id}/verify/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        answers: [
+          'Silver star sticker on the top lid and scuff on bottom-left corner',
+          'NIAT Library Study Carrels',
+          'Navy Sony wireless earbuds case'
+        ]
+      })
+    });
+    assert.equal(verifyRes.status, 200);
+    const verified = await verifyRes.json();
+    assert.equal(verified.match.status, 'HANDOFF_SCHEDULED');
+    assert.match(verified.match.handoff.claimCode, /^\d{6}$/);
+
+    const recoverRes = await fetch(`${baseUrl}/api/matches/${match.id}/recover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ claimCode: verified.match.handoff.claimCode })
+    });
+    assert.equal(recoverRes.status, 200);
+    const recovered = await recoverRes.json();
+    assert.equal(recovered.match.status, 'RECOVERED');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+

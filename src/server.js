@@ -118,6 +118,42 @@ export function createApp(overrides = {}) {
     }
   });
 
+  app.post('/api/search', async (req, res, next) => {
+    try {
+      const check = validateReportPayload({ ...req.body, type: 'lost' }, config.maxImageBytes);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error });
+      }
+      const searchResult = await workflow.searchFoundItems(check.data, extractHeaderApiKey(req));
+      return res.json(searchResult);
+    } catch (err) {
+      return next(err);
+    }
+  });
+
+  app.post('/api/found/:id/claim', async (req, res, next) => {
+    try {
+      const foundId = sanitizeText(req.params.id, 64);
+      const details = {
+        claimantName: sanitizeText(req.body?.claimantName || 'Owner Claimant', 60),
+        claimDescription: sanitizeText(req.body?.claimDescription || '', 300),
+        lat: Number(req.body?.lat),
+        lng: Number(req.body?.lng),
+        eventTime: sanitizeText(req.body?.eventTime || '', 40)
+      };
+      const match = await workflow.initiateClaimForFoundItem(foundId, details, extractHeaderApiKey(req));
+      return res.json({ match });
+    } catch (err) {
+      if (err.message.includes('not found')) {
+        return res.status(404).json({ error: err.message });
+      }
+      if (err.message.includes('already been recovered') || err.message.includes('locked')) {
+        return res.status(409).json({ error: err.message });
+      }
+      return next(err);
+    }
+  });
+
   app.post('/api/matches/:id/verify/start', async (req, res, next) => {
     try {
       const id = sanitizeText(req.params.id, 64);

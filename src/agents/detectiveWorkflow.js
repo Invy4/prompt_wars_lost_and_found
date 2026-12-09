@@ -180,14 +180,7 @@ export class DetectiveWorkflow {
       const { lostItem, foundItem, distanceKm, timeMeta, signals } = candidateEntry;
       const judge = await this.gemini.judgeVisualMatch(lostItem, foundItem, signals, apiKeyOverride);
 
-      const combinedConfidence = Number(
-        (
-          0.42 * judge.visualScore +
-          0.23 * signals.descriptionScore +
-          0.20 * signals.locationScore +
-          0.15 * signals.timeScore
-        ).toFixed(4)
-      );
+      const combinedConfidence = this.computeCombinedConfidence(judge.visualScore, signals);
 
       if (combinedConfidence < 0.42) {
         continue;
@@ -247,6 +240,159 @@ export class DetectiveWorkflow {
     }
 
     return createdMatches;
+  }
+
+  /**
+   * Computes weighted 4-signal match confidence.
+   * @param {number} visualScore
+   * @param {{ descriptionScore: number, locationScore: number, timeScore: number }} signals
+   * @returns {number}
+   */
+  computeCombinedConfidence(visualScore, signals) {
+    return Number(
+      (
+        0.42 * visualScore +
+        0.23 * signals.descriptionScore +
+        0.20 * signals.locationScore +
+        0.15 * signals.timeScore
+      ).toFixed(4)
+    );
+  }
+
+  /**
+   * Runs live AI search against reported Found items for an owner without requiring a Lost Alert first.
+   * @param {object} queryData
+   * @param {string} [apiKeyOverride]
+   */
+  async searchFoundItems(queryData, apiKeyOverride) {
+    await this.storage.init();
+    const probeItem = {
+      id: createId('query'),
+      ...queryData,
+      type: 'lost',
+      status: 'SEARCH',
+      vision: null,
+      embedding: null
+    };
+
+    probeItem.vision = await this.gemini.analyzeItemIntake(probeItem, apiKeyOverride);
+    const embedText = `${probeItem.title}. ${probeItem.description}. Tags: ${probeItem.vision.publicTags.join(', ')}`;
+    probeItem.embedding = await this.gemini.embedItemText(embedText, apiKeyOverride);
+
+    const foundItems = this.storage.getItems().filter((i) => i.type === 'found');
+    const topCandidates = rankCandidates(probeItem, foundItems, 5);
+    const results = [];
+
+    for (const candidateEntry of topCandidates) {
+      const { foundItem, distanceKm, timeMeta, signals } = candidateEntry;
+      const judge = await this.gemini.judgeVisualMatch(probeItem, foundItem, signals, apiKeyOverride);
+      const confidence = this.computeCombinedConfidence(judge.visualScore, signals);
+
+      results.push({
+        foundItem: toPublicItem(foundItem),
+        confidence,
+        distanceKm,
+        deltaHours: timeMeta.deltaHours,
+        signals: {
+          visual: judge.visualScore,
+          description: signals.descriptionScore,
+          location: signals.locationScore,
+          time: signals.timeScore
+        },
+        reasoning: judge.reasoning,
+        sharedFeatures: judge.sharedFeatures,
+        mode: judge.mode
+      });
+    }
+
+    results.sort((a, b) => b.confidence - a.confidence);
+    await this.logTrace(
+      'Owner Search Agent',
+      `Searched ${foundItems.length} found item(s) for "${probeItem.title}"`,
+      `Returned ${results.length} AI-ranked candidate(s). Top confidence: ${results[0] ? Math.round(results[0].confidence * 100) : 0}%.`,
+      probeItem.vision.mode
+    );
+
+    return { queryVision: probeItem.vision, results };
+  }
+
+  /**
+   * Starts a direct ownership claim on a Found item from the owner search view.
+   * @param {string} foundItemId
+   * @param {{ claimantName?: string, claimDescription?: string, lat?: number, lng?: number, eventTime?: string }} details
+   * @param {string} [apiKeyOverride]
+   */
+  async initiateClaimForFoundItem(foundItemId, details = {}, apiKeyOverride) {
+    await this.storage.init();
+    const foundItem = this.storage.getItemById(foundItemId);
+    if (!foundItem || foundItem.type !== 'found') {
+      throw new Error('Found item not found.');
+    }
+    if (foundItem.status === 'RECOVERED') {
+      throw new Error('This item has already been recovered.');
+    }
+
+    const existingActive = this.storage
+      .getMatches()
+      .find((m) => m.foundItemId === foundItem.id && !m.lockedOut && m.status !== 'RECOVERED');
+    if (existingActive) {
+      return this.startVerification(existingActive.id, apiKeyOverride);
+    }
+
+    const lostClaimRecord = {
+      id: createId('item'),
+      type: 'lost',
+      title: `Claim: ${foundItem.title}`,
+      description: details.claimDescription || `Owner claim initiated for "${foundItem.title}".`,
+      locationName: foundItem.locationName,
+      lat: Number.isFinite(details.lat) ? details.lat : foundItem.lat,
+      lng: Number.isFinite(details.lng) ? details.lng : foundItem.lng,
+      eventTime: details.eventTime || foundItem.eventTime,
+      reporterName: details.claimantName || 'Owner Claimant',
+      contactHint: 'In-app Claim Pass',
+      secretHint: '',
+      status: 'VERIFICATION_PENDING',
+      image: null,
+      vision: {
+        mode: 'claim',
+        category: foundItem.vision?.category || 'personal_item',
+        brand: '',
+        colors: [],
+        publicTags: foundItem.vision?.publicTags || [],
+        altText: foundItem.title,
+        piiDetected: false,
+        hiddenTraits: []
+      },
+      embedding: null,
+      createdAt: new Date().toISOString()
+    };
+
+    await this.storage.addItem(lostClaimRecord);
+
+    const matchRecord = {
+      id: createId('match'),
+      lostItemId: lostClaimRecord.id,
+      foundItemId: foundItem.id,
+      status: 'MATCH_FOUND',
+      confidence: 0.9,
+      distanceKm: 0,
+      deltaHours: 0,
+      signals: { visual: 0.9, description: 0.9, location: 1, time: 1 },
+      reasoning: 'Direct owner claim initiated from Found Items search.',
+      sharedFeatures: foundItem.vision?.publicTags || [],
+      mode: 'direct-claim',
+      questions: [],
+      attemptsUsed: 0,
+      maxAttempts: this.maxVerificationAttempts,
+      lockedOut: false,
+      verificationFeedback: null,
+      handoff: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    await this.storage.upsertMatch(matchRecord);
+    return this.startVerification(matchRecord.id, apiKeyOverride);
   }
 
   /**
