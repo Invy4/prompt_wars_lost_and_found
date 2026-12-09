@@ -235,3 +235,6 @@ export function createApp(overrides = {}) {
 
   return { app, storage, workflow, config };
 }
+
+const { app } = createApp();
+export default app;
