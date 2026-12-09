@@ -99,6 +99,13 @@ test('HTTP owner search (/api/search) and direct found-item claim (/api/found/:i
     assert.equal(verified.match.status, 'HANDOFF_SCHEDULED');
     assert.match(verified.match.handoff.claimCode, /^\d{6}$/);
 
+    const badClaimCodeRes = await fetch(`${baseUrl}/api/matches/${match.id}/recover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ claimCode: '000000' })
+    });
+    assert.equal(badClaimCodeRes.status, 400);
+
     const recoverRes = await fetch(`${baseUrl}/api/matches/${match.id}/recover`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -107,6 +114,13 @@ test('HTTP owner search (/api/search) and direct found-item claim (/api/found/:i
     assert.equal(recoverRes.status, 200);
     const recovered = await recoverRes.json();
     assert.equal(recovered.match.status, 'RECOVERED');
+
+    const missingItemClaim = await fetch(`${baseUrl}/api/found/nonexistent_id/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(missingItemClaim.status, 404);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

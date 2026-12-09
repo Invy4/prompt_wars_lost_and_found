@@ -155,7 +155,6 @@ export function validateReportPayload(body, maxImageBytes = 4 * 1024 * 1024) {
     }
     image = {
       mimeType: imgCheck.mimeType,
-      base64: imgCheck.base64,
       dataUrl: `data:${imgCheck.mimeType};base64,${imgCheck.base64}`,
       byteLength: imgCheck.byteLength
     };

@@ -534,6 +534,20 @@ select {
   margin: 4px 0;
 }
 
+.handoff-verify-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.handoff-verify-form input {
+  width: 190px;
+  padding: 6px 9px;
+  font-size: 0.84rem;
+}
+
 /* Right Side Feed */
 .side-panel {
   border-left: 1px solid var(--border);

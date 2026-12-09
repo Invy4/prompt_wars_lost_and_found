@@ -1,7 +1,18 @@
 import { EventEmitter } from 'node:events';
+import { HttpError } from '../utils/errors.js';
 import { buildGoogleMapsLink } from '../utils/geoTime.js';
 import { rankCandidates } from '../utils/similarity.js';
 import { createClaimCode, createId } from '../utils/validation.js';
+
+const CONFIDENCE_WEIGHTS = Object.freeze({
+  visual: 0.42,
+  description: 0.23,
+  location: 0.20,
+  time: 0.15
+});
+
+const MIN_MATCH_CONFIDENCE = 0.42;
+const STAGE1_CANDIDATE_LIMIT = 3;
 
 /**
  * Strips confidential verification attributes before returning an item to public API consumers.
@@ -37,7 +48,7 @@ export function toPublicItem(item) {
 }
 
 /**
- * Strips confidential verification ground-truth from match payloads when needed.
+ * Normalizes match data for public consumption.
  * @param {object} match
  * @returns {object}
  */
@@ -68,7 +79,7 @@ export function toPublicMatch(match) {
 /**
  * Orchestrates the 4-Agent Lost & Found Detective pipeline:
  * 1) Vision Intake Agent
- * 2) Autonomous Matching Agent (2-stage pre-filter + Gemini multimodal judge)
+ * 2) Autonomous Matching Agent (2-stage pre-filter + parallel multimodal judge)
  * 3) Ownership Verification Agent (hidden-trait Q&A + brute-force lockout)
  * 4) Recovery & Notification Agent
  */
@@ -112,40 +123,78 @@ export class DetectiveWorkflow {
   }
 
   /**
-   * Agent 1 + Agent 2: Ingests a new report, extracts vision traits, and autonomously scans for matches.
+   * Shared Agent-1 helper: extracts structured vision traits and embedding vector.
+   * @param {object} item
+   * @param {string} [apiKeyOverride]
+   */
+  async enrichItemWithVision(item, apiKeyOverride) {
+    const vision = await this.gemini.analyzeItemIntake(item, apiKeyOverride);
+    const embedText = `${item.title}. ${item.description}. Tags: ${vision.publicTags.join(', ')}`;
+    const embedding = await this.gemini.embedItemText(embedText, apiKeyOverride);
+    item.vision = vision;
+    item.embedding = embedding;
+    return item;
+  }
+
+  computeCombinedConfidence(visualScore, signals) {
+    const raw =
+      CONFIDENCE_WEIGHTS.visual * visualScore +
+      CONFIDENCE_WEIGHTS.description * signals.descriptionScore +
+      CONFIDENCE_WEIGHTS.location * signals.locationScore +
+      CONFIDENCE_WEIGHTS.time * signals.timeScore;
+    return Number(raw.toFixed(4));
+  }
+
+  async judgeCandidatesInParallel(candidates, apiKeyOverride) {
+    return Promise.all(
+      candidates.map(async (entry) => {
+        const judge = await this.gemini.judgeVisualMatch(
+          entry.lostItem,
+          entry.foundItem,
+          entry.signals,
+          apiKeyOverride
+        );
+        return {
+          ...entry,
+          judge,
+          confidence: this.computeCombinedConfidence(judge.visualScore, entry.signals)
+        };
+      })
+    );
+  }
+
+  /**
+   * Agent 1 + Agent 2: Ingests a new report, extracts vision traits, and scans for matches.
    * @param {object} reportData
    * @param {string} [apiKeyOverride]
    */
   async submitReport(reportData, apiKeyOverride) {
     await this.storage.init();
 
-    const item = {
-      id: createId('item'),
-      ...reportData,
-      status: 'REPORTED',
-      vision: null,
-      embedding: null,
-      createdAt: new Date().toISOString()
-    };
-
-    const vision = await this.gemini.analyzeItemIntake(item, apiKeyOverride);
-    item.vision = vision;
-
-    const embedText = `${item.title}. ${item.description}. Tags: ${vision.publicTags.join(', ')}`;
-    item.embedding = await this.gemini.embedItemText(embedText, apiKeyOverride);
+    const item = await this.enrichItemWithVision(
+      {
+        id: createId('item'),
+        ...reportData,
+        status: 'REPORTED',
+        vision: null,
+        embedding: null,
+        createdAt: new Date().toISOString()
+      },
+      apiKeyOverride
+    );
 
     await this.storage.addItem(item);
     await this.logTrace(
       'Vision Intake Agent',
       `Analyzed ${item.type.toUpperCase()} "${item.title}"`,
-      `Category: ${vision.category}; Tags: ${vision.publicTags.join(', ')}; Hidden verification traits protected: ${vision.hiddenTraits.length}; PII flagged: ${vision.piiDetected}`,
-      vision.mode
+      `Category: ${item.vision.category}; Tags: ${item.vision.publicTags.join(', ')}; Hidden traits protected: ${item.vision.hiddenTraits.length}; PII flagged: ${item.vision.piiDetected}`,
+      item.vision.mode
     );
 
-    if (vision.piiDetected) {
+    if (item.vision.piiDetected) {
       await this.notify(
         'Privacy Shield Triggered',
-        `Potential sensitive info detected in "${item.title}". Sensitive details were kept confidential for verification.`,
+        `Potential sensitive info detected in "${item.title}". Details kept confidential for verification.`,
         'warning'
       );
     }
@@ -162,150 +211,115 @@ export class DetectiveWorkflow {
   async findMatchesForItem(itemId, apiKeyOverride) {
     await this.storage.init();
     const sourceItem = this.storage.getItemById(itemId);
-    if (!sourceItem) {
-      throw new Error('Item not found.');
-    }
+    if (!sourceItem) throw new HttpError(404, 'Item not found.');
 
-    const topCandidates = rankCandidates(sourceItem, this.storage.getItems(), 3);
+    const topCandidates = rankCandidates(sourceItem, this.storage.getItems(), STAGE1_CANDIDATE_LIMIT);
     await this.logTrace(
       'Autonomous Matcher (Stage 1)',
       `Pre-filtered candidates for "${sourceItem.title}"`,
-      `Selected top ${topCandidates.length} candidates by geo, time, and semantic overlap (avoiding O(N^2) vision calls).`,
+      `Selected top ${topCandidates.length} candidates by geo, time, and semantic overlap.`,
       'algorithm'
     );
 
+    const judged = await this.judgeCandidatesInParallel(topCandidates, apiKeyOverride);
     const createdMatches = [];
 
-    for (const candidateEntry of topCandidates) {
-      const { lostItem, foundItem, distanceKm, timeMeta, signals } = candidateEntry;
-      const judge = await this.gemini.judgeVisualMatch(lostItem, foundItem, signals, apiKeyOverride);
-
-      const combinedConfidence = this.computeCombinedConfidence(judge.visualScore, signals);
-
-      if (combinedConfidence < 0.42) {
-        continue;
-      }
-
-      const existing = this.storage
-        .getMatches()
-        .find((m) => m.lostItemId === lostItem.id && m.foundItemId === foundItem.id);
-
-      const matchRecord = existing || {
-        id: createId('match'),
-        lostItemId: lostItem.id,
-        foundItemId: foundItem.id,
-        status: 'MATCH_FOUND',
-        questions: [],
-        attemptsUsed: 0,
-        maxAttempts: this.maxVerificationAttempts,
-        lockedOut: false,
-        verificationFeedback: null,
-        handoff: null,
-        createdAt: new Date().toISOString()
-      };
-
-      matchRecord.confidence = combinedConfidence;
-      matchRecord.distanceKm = distanceKm;
-      matchRecord.deltaHours = timeMeta.deltaHours;
-      matchRecord.signals = {
-        visual: judge.visualScore,
-        description: signals.descriptionScore,
-        location: signals.locationScore,
-        time: signals.timeScore
-      };
-      matchRecord.reasoning = judge.reasoning;
-      matchRecord.sharedFeatures = judge.sharedFeatures;
-      matchRecord.mode = judge.mode;
-      matchRecord.updatedAt = new Date().toISOString();
-
-      await this.storage.upsertMatch(matchRecord);
-      await this.storage.updateItem(lostItem.id, { status: 'MATCH_FOUND' });
-      await this.storage.updateItem(foundItem.id, { status: 'MATCH_FOUND' });
-
+    for (const entry of judged) {
+      if (entry.confidence < MIN_MATCH_CONFIDENCE) continue;
+      const matchRecord = await this.persistMatchCandidate(entry);
       createdMatches.push(matchRecord);
-
-      await this.logTrace(
-        'Multimodal Match Judge (Stage 2)',
-        `Match ${Math.round(combinedConfidence * 100)}% between "${lostItem.title}" & "${foundItem.title}"`,
-        `${judge.reasoning} (Distance: ${distanceKm} km, Time delta: ${timeMeta.deltaHours}h)`,
-        judge.mode
-      );
-
-      await this.notify(
-        `Potential Match (${Math.round(combinedConfidence * 100)}%)`,
-        `"${lostItem.title}" matched with "${foundItem.title}" (${distanceKm} km apart). Ready for ownership verification.`,
-        'success',
-        matchRecord.id
-      );
     }
 
     return createdMatches;
   }
 
-  /**
-   * Computes weighted 4-signal match confidence.
-   * @param {number} visualScore
-   * @param {{ descriptionScore: number, locationScore: number, timeScore: number }} signals
-   * @returns {number}
-   */
-  computeCombinedConfidence(visualScore, signals) {
-    return Number(
-      (
-        0.42 * visualScore +
-        0.23 * signals.descriptionScore +
-        0.20 * signals.locationScore +
-        0.15 * signals.timeScore
-      ).toFixed(4)
+  async persistMatchCandidate(entry) {
+    const { lostItem, foundItem, distanceKm, timeMeta, signals, judge, confidence } = entry;
+    const existing = this.storage.getMatchByPair(lostItem.id, foundItem.id);
+    const nowIso = new Date().toISOString();
+
+    const matchRecord = {
+      id: existing?.id || createId('match'),
+      lostItemId: lostItem.id,
+      foundItemId: foundItem.id,
+      status: existing?.status || 'MATCH_FOUND',
+      questions: existing?.questions || [],
+      attemptsUsed: existing?.attemptsUsed || 0,
+      maxAttempts: existing?.maxAttempts || this.maxVerificationAttempts,
+      lockedOut: Boolean(existing?.lockedOut),
+      verificationFeedback: existing?.verificationFeedback || null,
+      handoff: existing?.handoff || null,
+      createdAt: existing?.createdAt || nowIso,
+      confidence,
+      distanceKm,
+      deltaHours: timeMeta.deltaHours,
+      signals: {
+        visual: judge.visualScore,
+        description: signals.descriptionScore,
+        location: signals.locationScore,
+        time: signals.timeScore
+      },
+      reasoning: judge.reasoning,
+      sharedFeatures: judge.sharedFeatures,
+      mode: judge.mode,
+      updatedAt: nowIso
+    };
+
+    await this.storage.upsertMatch(matchRecord);
+    await this.storage.updateItem(lostItem.id, { status: 'MATCH_FOUND' });
+    await this.storage.updateItem(foundItem.id, { status: 'MATCH_FOUND' });
+
+    await this.logTrace(
+      'Multimodal Match Judge (Stage 2)',
+      `Match ${Math.round(confidence * 100)}% between "${lostItem.title}" & "${foundItem.title}"`,
+      `${judge.reasoning} (Distance: ${distanceKm} km, Time delta: ${timeMeta.deltaHours}h)`,
+      judge.mode
     );
+
+    await this.notify(
+      `Potential Match (${Math.round(confidence * 100)}%)`,
+      `"${lostItem.title}" matched with "${foundItem.title}" (${distanceKm} km apart). Ready for ownership verification.`,
+      'success',
+      matchRecord.id
+    );
+
+    return matchRecord;
   }
 
   /**
-   * Runs live AI search against reported Found items for an owner without requiring a Lost Alert first.
+   * Runs live AI search against reported Found items for an owner without creating a Lost Alert first.
    * @param {object} queryData
    * @param {string} [apiKeyOverride]
    */
   async searchFoundItems(queryData, apiKeyOverride) {
     await this.storage.init();
-    const probeItem = {
-      id: createId('query'),
-      ...queryData,
-      type: 'lost',
-      status: 'SEARCH',
-      vision: null,
-      embedding: null
-    };
-
-    probeItem.vision = await this.gemini.analyzeItemIntake(probeItem, apiKeyOverride);
-    const embedText = `${probeItem.title}. ${probeItem.description}. Tags: ${probeItem.vision.publicTags.join(', ')}`;
-    probeItem.embedding = await this.gemini.embedItemText(embedText, apiKeyOverride);
+    const probeItem = await this.enrichItemWithVision(
+      { id: createId('query'), ...queryData, type: 'lost', status: 'SEARCH', vision: null, embedding: null },
+      apiKeyOverride
+    );
 
     const foundItems = this.storage.getItems().filter((i) => i.type === 'found');
-    const topCandidates = rankCandidates(probeItem, foundItems, 5);
-    const results = [];
+    const topCandidates = rankCandidates(probeItem, foundItems, STAGE1_CANDIDATE_LIMIT);
+    const judged = await this.judgeCandidatesInParallel(topCandidates, apiKeyOverride);
 
-    for (const candidateEntry of topCandidates) {
-      const { foundItem, distanceKm, timeMeta, signals } = candidateEntry;
-      const judge = await this.gemini.judgeVisualMatch(probeItem, foundItem, signals, apiKeyOverride);
-      const confidence = this.computeCombinedConfidence(judge.visualScore, signals);
-
-      results.push({
-        foundItem: toPublicItem(foundItem),
-        confidence,
-        distanceKm,
-        deltaHours: timeMeta.deltaHours,
+    const results = judged
+      .map((entry) => ({
+        foundItem: toPublicItem(entry.foundItem),
+        confidence: entry.confidence,
+        distanceKm: entry.distanceKm,
+        deltaHours: entry.timeMeta.deltaHours,
         signals: {
-          visual: judge.visualScore,
-          description: signals.descriptionScore,
-          location: signals.locationScore,
-          time: signals.timeScore
+          visual: entry.judge.visualScore,
+          description: entry.signals.descriptionScore,
+          location: entry.signals.locationScore,
+          time: entry.signals.timeScore
         },
-        reasoning: judge.reasoning,
-        sharedFeatures: judge.sharedFeatures,
-        mode: judge.mode
-      });
-    }
+        reasoning: entry.judge.reasoning,
+        sharedFeatures: entry.judge.sharedFeatures,
+        mode: entry.judge.mode
+      }))
+      .sort((a, b) => b.confidence - a.confidence);
 
-    results.sort((a, b) => b.confidence - a.confidence);
     await this.logTrace(
       'Owner Search Agent',
       `Searched ${foundItems.length} found item(s) for "${probeItem.title}"`,
@@ -319,17 +333,17 @@ export class DetectiveWorkflow {
   /**
    * Starts a direct ownership claim on a Found item from the owner search view.
    * @param {string} foundItemId
-   * @param {{ claimantName?: string, claimDescription?: string, lat?: number, lng?: number, eventTime?: string }} details
+   * @param {object} details
    * @param {string} [apiKeyOverride]
    */
   async initiateClaimForFoundItem(foundItemId, details = {}, apiKeyOverride) {
     await this.storage.init();
     const foundItem = this.storage.getItemById(foundItemId);
     if (!foundItem || foundItem.type !== 'found') {
-      throw new Error('Found item not found.');
+      throw new HttpError(404, 'Found item not found.');
     }
     if (foundItem.status === 'RECOVERED') {
-      throw new Error('This item has already been recovered.');
+      throw new HttpError(409, 'This item has already been recovered.');
     }
 
     const existingActive = this.storage
@@ -369,6 +383,7 @@ export class DetectiveWorkflow {
 
     await this.storage.addItem(lostClaimRecord);
 
+    const nowIso = new Date().toISOString();
     const matchRecord = {
       id: createId('match'),
       lostItemId: lostClaimRecord.id,
@@ -387,8 +402,8 @@ export class DetectiveWorkflow {
       lockedOut: false,
       verificationFeedback: null,
       handoff: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: nowIso,
+      updatedAt: nowIso
     };
 
     await this.storage.upsertMatch(matchRecord);
@@ -403,11 +418,11 @@ export class DetectiveWorkflow {
   async startVerification(matchId, apiKeyOverride) {
     await this.storage.init();
     const match = this.storage.getMatchById(matchId);
-    if (!match) throw new Error('Match not found.');
-    if (match.lockedOut) throw new Error('Verification locked due to too many failed attempts.');
+    if (!match) throw new HttpError(404, 'Match not found.');
+    if (match.lockedOut) throw new HttpError(429, 'Verification locked due to too many failed attempts.');
 
     const foundItem = this.storage.getItemById(match.foundItemId);
-    if (!foundItem) throw new Error('Found item missing.');
+    if (!foundItem) throw new HttpError(404, 'Found item missing.');
 
     if (!match.questions || match.questions.length === 0) {
       const generated = await this.gemini.generateVerificationQuestions(foundItem, apiKeyOverride);
@@ -439,15 +454,15 @@ export class DetectiveWorkflow {
   async submitVerification(matchId, answers, apiKeyOverride) {
     await this.storage.init();
     const match = this.storage.getMatchById(matchId);
-    if (!match) throw new Error('Match not found.');
-    if (match.lockedOut) throw new Error('Verification locked after exceeding maximum attempts.');
+    if (!match) throw new HttpError(404, 'Match not found.');
+    if (match.lockedOut) throw new HttpError(429, 'Verification locked after exceeding maximum attempts.');
     if (match.status === 'VERIFIED' || match.status === 'HANDOFF_SCHEDULED' || match.status === 'RECOVERED') {
       return toPublicMatch(match);
     }
 
     const foundItem = this.storage.getItemById(match.foundItemId);
     const lostItem = this.storage.getItemById(match.lostItemId);
-    if (!foundItem || !lostItem) throw new Error('Matched items not found.');
+    if (!foundItem || !lostItem) throw new HttpError(404, 'Matched items not found.');
 
     if (!match.questions || match.questions.length === 0) {
       await this.startVerification(match.id, apiKeyOverride);
@@ -462,61 +477,69 @@ export class DetectiveWorkflow {
     );
 
     const attemptsUsed = (latestMatch.attemptsUsed || 0) + 1;
-
     if (evaluation.verified) {
-      const claimCode = createClaimCode();
-      const handoff = {
-        claimCode,
-        pickupLocation: `${foundItem.locationName} — Security / Front Desk`,
-        mapsUrl: buildGoogleMapsLink(foundItem.lat, foundItem.lng),
-        finderContactHint: foundItem.contactHint || 'Verified In-App Handoff',
-        suggestedWindow: 'Today, within campus/public security desk hours (9:00 AM – 6:00 PM)',
-        verifiedAt: new Date().toISOString()
-      };
-
-      const updated = await this.storage.updateMatch(match.id, {
-        status: 'HANDOFF_SCHEDULED',
-        attemptsUsed,
-        verificationFeedback: evaluation.feedback,
-        handoff,
-        updatedAt: new Date().toISOString()
-      });
-
-      await this.storage.updateItem(lostItem.id, { status: 'HANDOFF_SCHEDULED' });
-      await this.storage.updateItem(foundItem.id, { status: 'HANDOFF_SCHEDULED' });
-
-      await this.logTrace(
-        'Recovery & Handoff Agent',
-        `Ownership verified (${Math.round(evaluation.confidence * 100)}%) — Claim Code issued`,
-        `Scheduled safe handoff at "${handoff.pickupLocation}" with Claim Code #${claimCode}.`,
-        evaluation.mode
-      );
-
-      await this.notify(
-        'Ownership Verified! Claim Pass Ready',
-        `Your claim for "${foundItem.title}" is approved. Use Claim Code #${claimCode} at ${handoff.pickupLocation}.`,
-        'success',
-        match.id
-      );
-
-      return toPublicMatch(updated);
+      return this.completeVerifiedHandoff(latestMatch, foundItem, lostItem, attemptsUsed, evaluation);
     }
+    return this.recordFailedAttempt(latestMatch, attemptsUsed, evaluation);
+  }
 
+  async completeVerifiedHandoff(match, foundItem, lostItem, attemptsUsed, evaluation) {
+    const claimCode = createClaimCode();
+    const handoff = {
+      claimCode,
+      pickupLocation: `${foundItem.locationName} — ${foundItem.contactHint || 'Security / Front Desk'}`,
+      mapsUrl: buildGoogleMapsLink(foundItem.lat, foundItem.lng),
+      finderContactHint: foundItem.contactHint || 'Verified In-App Handoff',
+      suggestedWindow: 'Today, within security desk hours (9:00 AM – 6:00 PM)',
+      verifiedAt: new Date().toISOString()
+    };
+
+    const updated = await this.storage.updateMatch(match.id, {
+      status: 'HANDOFF_SCHEDULED',
+      attemptsUsed,
+      verificationFeedback: evaluation.feedback,
+      handoff,
+      updatedAt: new Date().toISOString()
+    });
+
+    await this.storage.updateItem(lostItem.id, { status: 'HANDOFF_SCHEDULED' });
+    await this.storage.updateItem(foundItem.id, { status: 'HANDOFF_SCHEDULED' });
+
+    await this.logTrace(
+      'Recovery & Handoff Agent',
+      `Ownership verified (${Math.round(evaluation.confidence * 100)}%) — Claim Code issued`,
+      `Scheduled safe handoff at "${handoff.pickupLocation}" with Claim Code #${claimCode}.`,
+      evaluation.mode
+    );
+
+    await this.notify(
+      'Ownership Verified! Claim Pass Ready',
+      `Your claim for "${foundItem.title}" is approved. Present Claim Code #${claimCode} at ${handoff.pickupLocation}.`,
+      'success',
+      match.id
+    );
+
+    return toPublicMatch(updated);
+  }
+
+  async recordFailedAttempt(match, attemptsUsed, evaluation) {
     const lockedOut = attemptsUsed >= this.maxVerificationAttempts;
+    const feedback = lockedOut
+      ? 'Maximum verification attempts reached. Escalated for manual campus security review.'
+      : evaluation.feedback;
+
     const updated = await this.storage.updateMatch(match.id, {
       attemptsUsed,
       lockedOut,
       status: lockedOut ? 'LOCKED_OUT' : 'VERIFICATION_PENDING',
-      verificationFeedback: lockedOut
-        ? 'Maximum verification attempts reached. Escalated for manual campus security review.'
-        : evaluation.feedback,
+      verificationFeedback: feedback,
       updatedAt: new Date().toISOString()
     });
 
     await this.logTrace(
       'Ownership Verification Agent',
       lockedOut ? 'Verification locked after failed attempts' : `Attempt ${attemptsUsed}/${this.maxVerificationAttempts} failed`,
-      updated.verificationFeedback,
+      feedback,
       evaluation.mode
     );
 
@@ -533,16 +556,16 @@ export class DetectiveWorkflow {
   }
 
   /**
-   * Agent 4: Marks the scheduled handoff as completed/recovered.
+   * Agent 4: Marks the scheduled handoff as completed/recovered after matching the 6-digit claim code.
    * @param {string} matchId
    * @param {string} claimCode
    */
   async confirmRecovery(matchId, claimCode) {
     await this.storage.init();
     const match = this.storage.getMatchById(matchId);
-    if (!match) throw new Error('Match not found.');
+    if (!match) throw new HttpError(404, 'Match not found.');
     if (!match.handoff || String(claimCode).trim() !== match.handoff.claimCode) {
-      throw new Error('Invalid 6-digit claim code.');
+      throw new HttpError(400, 'Invalid 6-digit claim code.');
     }
 
     const updated = await this.storage.updateMatch(match.id, {
@@ -557,7 +580,7 @@ export class DetectiveWorkflow {
     await this.logTrace(
       'Recovery & Handoff Agent',
       `Item recovery confirmed for match ${match.id}`,
-      'Claim code validated and case closed as RECOVERED.',
+      'Claim code validated at handoff desk and case closed as RECOVERED.',
       'system'
     );
 

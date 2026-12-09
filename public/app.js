@@ -1,3 +1,12 @@
+import { apiFetch, escapeText } from './js/api.js';
+import {
+  renderMatches,
+  renderNotifications,
+  renderSearchResults,
+  renderSideFeed,
+  renderTraces
+} from './js/render.js';
+
 const state = {
   geminiConfigured: false,
   items: [],
@@ -25,7 +34,7 @@ const TAB_META = {
   },
   matches: {
     title: 'Matches & Claims',
-    subtitle: 'Review AI-paired candidates, verify ownership, and get your 6-digit Claim Pass.'
+    subtitle: 'Review AI-paired candidates, verify ownership, and confirm handoff with the 6-digit Claim Code.'
   },
   notifications: {
     title: 'Notifications',
@@ -84,46 +93,12 @@ const el = {
   sessionApiKey: document.getElementById('session-api-key')
 };
 
-function escapeText(value) {
-  const div = document.createElement('div');
-  div.textContent = String(value ?? '');
-  return div.innerHTML;
-}
-
-function getHeaders() {
-  const headers = { 'Content-Type': 'application/json' };
-  const sessionKey = sessionStorage.getItem('gemini_api_key');
-  if (sessionKey) headers['x-gemini-api-key'] = sessionKey;
-  return headers;
-}
-
 function showToast(message, level = 'info') {
   const node = document.createElement('div');
   node.className = `toast ${level}`;
   node.textContent = message;
   el.toast.prepend(node);
   setTimeout(() => node.remove(), 6000);
-}
-
-async function apiFetch(url, options = {}) {
-  const res = await fetch(url, {
-    ...options,
-    headers: { ...getHeaders(), ...(options.headers || {}) }
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
-  }
-  return data;
-}
-
-function signalBar(label, val) {
-  const pct = Math.round((val || 0) * 100);
-  return `
-    <div class="signal-box">
-      <div>${escapeText(label)}: <strong>${pct}%</strong></div>
-      <div class="progress-track" aria-hidden="true"><div class="progress-fill" style="width:${pct}%"></div></div>
-    </div>`;
 }
 
 function updateCountsAndStatus() {
@@ -143,235 +118,13 @@ function updateCountsAndStatus() {
   el.countLost.textContent = String(state.items.filter((i) => i.type === 'lost').length);
 }
 
-function renderSideFeed() {
-  const isFound = state.sideFilter === 'found';
-  el.sideHeading.textContent = isFound ? 'Recently Found' : 'Active Lost Alerts';
-  el.sideSub.textContent = isFound
-    ? 'Turned-in items ready for owner verification.'
-    : 'Owners looking for these missing items.';
-
-  document.getElementById('side-filter-found').classList.toggle('active', isFound);
-  document.getElementById('side-filter-lost').classList.toggle('active', !isFound);
-
-  const q = state.sideQuery.trim().toLowerCase();
-  const filtered = state.items
-    .filter((i) => i.type === state.sideFilter)
-    .filter((i) => {
-      if (!q) return true;
-      return (
-        i.title.toLowerCase().includes(q) ||
-        i.description.toLowerCase().includes(q) ||
-        i.locationName.toLowerCase().includes(q)
-      );
-    });
-
-  if (filtered.length === 0) {
-    el.sideFeedList.innerHTML = '<p class="muted">No items in this list match your filter.</p>';
-    return;
-  }
-
-  el.sideFeedList.innerHTML = filtered
-    .map((item) => {
-      const thumb = item.imageDataUrl
-        ? `<img class="side-thumb" src="${escapeText(item.imageDataUrl)}" alt="${escapeText(item.vision?.altText || item.title)}">`
-        : '';
-      const actionBtn =
-        item.type === 'found' && item.status !== 'RECOVERED'
-          ? `<button type="button" class="btn btn-primary btn-sm" data-action="claim-found" data-id="${escapeText(item.id)}">Claim This Item</button>`
-          : `<button type="button" class="btn btn-secondary btn-sm" data-action="match-item" data-id="${escapeText(item.id)}">Scan Matches</button>`;
-
-      return `
-        <article class="side-item">
-          <div class="side-item-top">
-            ${thumb}
-            <div>
-              <h3 class="side-item-title">${escapeText(item.title)}</h3>
-              <div class="muted">${escapeText(item.locationName)}</div>
-            </div>
-          </div>
-          <div class="badge-row">
-            <span class="tag">${escapeText(item.status)}</span>
-            ${item.vision?.piiDetected ? '<span class="badge badge-shield">PII Masked</span>' : ''}
-          </div>
-          ${actionBtn}
-        </article>`;
-    })
-    .join('');
-}
-
-function renderSearchResults() {
-  if (!state.searchResults) {
-    el.searchResultsRegion.innerHTML = '';
-    return;
-  }
-
-  const { results } = state.searchResults;
-  if (!results || results.length === 0) {
-    el.searchResultsRegion.innerHTML = `
-      <div class="card">
-        <h3>No Matching Found Items Yet</h3>
-        <p class="muted">Click <strong>Post Lost Alert</strong> above to save your report—our autonomous agent will notify you as soon as a finder turns it in.</p>
-      </div>`;
-    return;
-  }
-
-  el.searchResultsRegion.innerHTML = `
-    <h3>Top AI-Matched Found Items (${results.length})</h3>
-    ${results
-      .map((r) => {
-        const item = r.foundItem;
-        const pct = Math.round((r.confidence || 0) * 100);
-        const thumb = item.imageDataUrl
-          ? `<img class="result-thumb" src="${escapeText(item.imageDataUrl)}" alt="${escapeText(item.vision?.altText || item.title)}">`
-          : '';
-        return `
-          <article class="result-card">
-            <div class="result-head">
-              ${thumb}
-              <div style="flex:1">
-                <div class="row-between">
-                  <strong>${escapeText(item.title)}</strong>
-                  <span class="badge badge-found">${pct}% Match</span>
-                </div>
-                <div class="muted">${escapeText(item.locationName)} · ${escapeText(r.distanceKm)} km away</div>
-              </div>
-            </div>
-            <div class="signal-grid">
-              ${signalBar('Visual', r.signals?.visual)}
-              ${signalBar('Text', r.signals?.description)}
-              ${signalBar('Location', r.signals?.location)}
-              ${signalBar('Time', r.signals?.time)}
-            </div>
-            <p class="muted">${escapeText(r.reasoning)}</p>
-            <div class="row-between">
-              <span class="tag">Mode: ${escapeText(r.mode)}</span>
-              <button type="button" class="btn btn-primary btn-sm" data-action="claim-found" data-id="${escapeText(item.id)}">
-                Claim &amp; Verify Ownership
-              </button>
-            </div>
-          </article>`;
-      })
-      .join('')}`;
-}
-
-function renderMatches() {
-  if (state.matches.length === 0) {
-    el.panelMatches.innerHTML = `
-      <div class="card">
-        <h3>No Active Matches or Claims</h3>
-        <p class="muted">Search for a lost item, claim a turned-in item on the right, or click <strong>Run Demo Match</strong> in the sidebar.</p>
-      </div>`;
-    return;
-  }
-
-  const byId = new Map(state.items.map((i) => [i.id, i]));
-  el.panelMatches.innerHTML = state.matches
-    .map((m) => {
-      const lost = byId.get(m.lostItemId);
-      const found = byId.get(m.foundItemId);
-      const pct = Math.round((m.confidence || 0) * 100);
-
-      let actionHtml = '';
-      if (m.status === 'HANDOFF_SCHEDULED' && m.handoff) {
-        actionHtml = `
-          <div class="handoff-box">
-            <div><strong>Claim Pass Ready</strong> — Present code at <strong>${escapeText(m.handoff.pickupLocation)}</strong></div>
-            <div class="claim-code">#${escapeText(m.handoff.claimCode)}</div>
-            <div class="badge-row">
-              <a class="btn btn-secondary btn-sm" href="${escapeText(m.handoff.mapsUrl)}" target="_blank" rel="noopener noreferrer">Open Google Maps</a>
-              <button type="button" class="btn btn-primary btn-sm" data-action="confirm-recovery" data-id="${escapeText(m.id)}" data-code="${escapeText(m.handoff.claimCode)}">Confirm Recovered</button>
-            </div>
-          </div>`;
-      } else if (m.status === 'RECOVERED') {
-        actionHtml = '<div class="handoff-box"><strong>Case Closed: RECOVERED</strong> · Item returned to owner.</div>';
-      } else if (m.lockedOut) {
-        actionHtml = `<div class="toast error">Verification locked after ${m.attemptsUsed} failed attempts. Escalated to review.</div>`;
-      } else {
-        actionHtml = `
-          <button type="button" class="btn btn-primary" data-action="open-verify" data-id="${escapeText(m.id)}">
-            ${m.questions?.length ? 'Continue Verification' : 'Verify Ownership to Claim'}
-          </button>`;
-      }
-
-      return `
-        <article class="match-card">
-          <div class="row-between">
-            <strong>Match Confidence: ${pct}% <span class="tag">${escapeText(m.status)}</span></strong>
-            <span class="tag">${escapeText(m.distanceKm)} km · Δ${escapeText(m.deltaHours)}h</span>
-          </div>
-          <div class="match-pair">
-            <div class="pair-box">
-              <div><span class="badge badge-lost">Lost / Claim</span></div>
-              <strong>${escapeText(lost?.title || m.lostItemId)}</strong>
-              <span class="muted">${escapeText(lost?.locationName || '')}</span>
-            </div>
-            <div class="pair-box">
-              <div><span class="badge badge-found">Found</span></div>
-              <strong>${escapeText(found?.title || m.foundItemId)}</strong>
-              <span class="muted">${escapeText(found?.locationName || '')}</span>
-            </div>
-          </div>
-          <div class="signal-grid">
-            ${signalBar('Visual', m.signals?.visual)}
-            ${signalBar('Text', m.signals?.description)}
-            ${signalBar('Location', m.signals?.location)}
-            ${signalBar('Time', m.signals?.time)}
-          </div>
-          <p class="muted">${escapeText(m.reasoning)}</p>
-          ${actionHtml}
-        </article>`;
-    })
-    .join('');
-}
-
-function renderNotifications() {
-  if (state.notifications.length === 0) {
-    el.panelNotifications.innerHTML =
-      '<div class="card"><p class="muted">No notifications yet. Match alerts and Claim Passes appear here in real time.</p></div>';
-    return;
-  }
-  el.panelNotifications.innerHTML = state.notifications
-    .map(
-      (n) => `
-      <article class="match-card">
-        <div class="row-between">
-          <strong>${escapeText(n.title)}</strong>
-          <span class="tag">${new Date(n.timestamp).toLocaleTimeString()}</span>
-        </div>
-        <p class="muted">${escapeText(n.message)}</p>
-      </article>`
-    )
-    .join('');
-}
-
-function renderTraces() {
-  if (state.traces.length === 0) {
-    el.panelTraces.innerHTML =
-      '<div class="card"><p class="muted">No agent actions logged yet. Run a search, report an item, or click Run Demo Match.</p></div>';
-    return;
-  }
-  el.panelTraces.innerHTML = `<ol class="trace-list">${state.traces
-    .map(
-      (t) => `
-      <li class="trace-item">
-        <div class="row-between">
-          <span class="trace-agent">${escapeText(t.agent)}</span>
-          <span class="tag">${escapeText(t.mode)} · ${new Date(t.timestamp).toLocaleTimeString()}</span>
-        </div>
-        <strong>${escapeText(t.action)}</strong>
-        <p class="muted">${escapeText(t.detail)}</p>
-      </li>`
-    )
-    .join('')}</ol>`;
-}
-
 function renderAll() {
   updateCountsAndStatus();
-  renderSideFeed();
-  renderSearchResults();
-  renderMatches();
-  renderNotifications();
-  renderTraces();
+  renderSideFeed(state, el);
+  renderSearchResults(state, el);
+  renderMatches(state, el);
+  renderNotifications(state, el);
+  renderTraces(state, el);
 }
 
 async function refreshDashboard() {
@@ -406,13 +159,9 @@ function switchTab(tabName) {
     panel.hidden = !active;
   }
 
-  // Context-aware side feed: owners see Found items; finders see Lost alerts
-  if (tabName === 'report-found') {
-    state.sideFilter = 'lost';
-  } else if (tabName === 'find') {
-    state.sideFilter = 'found';
-  }
-  renderSideFeed();
+  if (tabName === 'report-found') state.sideFilter = 'lost';
+  else if (tabName === 'find') state.sideFilter = 'found';
+  renderSideFeed(state, el);
 }
 
 async function openVerificationModal(matchId) {
@@ -501,6 +250,15 @@ function setupPhotoInput(inputEl, previewWrap, previewImg, clearBtn, targetKey) 
   });
 }
 
+function bindPreset(selectEl, latEl, lngEl, locEl) {
+  selectEl.addEventListener('change', () => {
+    const [lat, lng, name] = selectEl.value.split(',');
+    latEl.value = lat;
+    lngEl.value = lng;
+    locEl.value = name;
+  });
+}
+
 function getLostPayload() {
   const fd = new FormData(el.lostForm);
   return {
@@ -517,43 +275,28 @@ function getLostPayload() {
 }
 
 function wireEvents() {
-  document.getElementById('tab-find').addEventListener('click', () => switchTab('find'));
-  document.getElementById('tab-report-found').addEventListener('click', () => switchTab('report-found'));
-  document.getElementById('tab-matches').addEventListener('click', () => switchTab('matches'));
-  document.getElementById('tab-notifications').addEventListener('click', () => switchTab('notifications'));
-  document.getElementById('tab-traces').addEventListener('click', () => switchTab('traces'));
+  for (const id of ['find', 'report-found', 'matches', 'notifications', 'traces']) {
+    document.getElementById(`tab-${id}`).addEventListener('click', () => switchTab(id));
+  }
 
   document.getElementById('side-filter-found').addEventListener('click', () => {
     state.sideFilter = 'found';
-    renderSideFeed();
+    renderSideFeed(state, el);
   });
   document.getElementById('side-filter-lost').addEventListener('click', () => {
     state.sideFilter = 'lost';
-    renderSideFeed();
+    renderSideFeed(state, el);
   });
   el.sideSearch.addEventListener('input', () => {
     state.sideQuery = el.sideSearch.value;
-    renderSideFeed();
+    renderSideFeed(state, el);
   });
 
-  el.lostPreset.addEventListener('change', () => {
-    const [lat, lng, name] = el.lostPreset.value.split(',');
-    el.lostLat.value = lat;
-    el.lostLng.value = lng;
-    el.lostLocation.value = name;
-  });
-
-  el.foundPreset.addEventListener('change', () => {
-    const [lat, lng, name] = el.foundPreset.value.split(',');
-    el.foundLat.value = lat;
-    el.foundLng.value = lng;
-    el.foundLocation.value = name;
-  });
-
+  bindPreset(el.lostPreset, el.lostLat, el.lostLng, el.lostLocation);
+  bindPreset(el.foundPreset, el.foundLat, el.foundLng, el.foundLocation);
   setupPhotoInput(el.lostPhoto, el.lostPreviewWrap, el.lostPreview, document.getElementById('lost-clear-photo'), 'lostPhotoDataUrl');
   setupPhotoInput(el.foundPhoto, el.foundPreviewWrap, el.foundPreview, document.getElementById('found-clear-photo'), 'foundPhotoDataUrl');
 
-  // Owner Flow 1: Instant AI Search across Found items
   el.lostForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const btn = document.getElementById('btn-search-lost');
@@ -574,13 +317,9 @@ function wireEvents() {
     }
   });
 
-  // Owner Flow 2: Post Lost Alert if item isn't found yet
   document.getElementById('btn-post-lost-alert').addEventListener('click', async () => {
     try {
-      const res = await apiFetch('/api/items', {
-        method: 'POST',
-        body: JSON.stringify(getLostPayload())
-      });
+      const res = await apiFetch('/api/items', { method: 'POST', body: JSON.stringify(getLostPayload()) });
       showToast(
         res.matches?.length
           ? `Lost Alert posted & ${res.matches.length} automatic match(es) found!`
@@ -598,7 +337,6 @@ function wireEvents() {
     }
   });
 
-  // Finder Flow: Detailed Found Report + Confidential Traits
   el.foundForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const fd = new FormData(el.foundForm);
@@ -661,6 +399,24 @@ function wireEvents() {
     showToast('Demo data restored.', 'info');
   });
 
+  document.addEventListener('submit', async (ev) => {
+    const form = ev.target.closest('form.handoff-verify-form');
+    if (!form) return;
+    ev.preventDefault();
+    const matchId = form.dataset.matchId;
+    const claimCode = form.elements.claimCode.value.trim();
+    try {
+      await apiFetch(`/api/matches/${encodeURIComponent(matchId)}/recover`, {
+        method: 'POST',
+        body: JSON.stringify({ claimCode })
+      });
+      await refreshDashboard();
+      showToast('Claim code verified! Item marked RECOVERED.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
   document.addEventListener('click', async (ev) => {
     const camBtn = ev.target.closest('button[data-camera-target]');
     if (camBtn) {
@@ -677,16 +433,13 @@ function wireEvents() {
 
     const btn = ev.target.closest('button[data-action]');
     if (!btn) return;
-    const action = btn.dataset.action;
-    const id = btn.dataset.id;
+    const { action, id } = btn.dataset;
 
     if (action === 'claim-found') {
       try {
         const res = await apiFetch(`/api/found/${encodeURIComponent(id)}/claim`, {
           method: 'POST',
-          body: JSON.stringify({
-            claimDescription: document.getElementById('lost-description')?.value || ''
-          })
+          body: JSON.stringify({ claimDescription: document.getElementById('lost-description')?.value || '' })
         });
         await refreshDashboard();
         await openVerificationModal(res.match.id);
@@ -704,17 +457,6 @@ function wireEvents() {
       }
     } else if (action === 'open-verify') {
       await openVerificationModal(id);
-    } else if (action === 'confirm-recovery') {
-      try {
-        await apiFetch(`/api/matches/${encodeURIComponent(id)}/recover`, {
-          method: 'POST',
-          body: JSON.stringify({ claimCode: btn.dataset.code })
-        });
-        await refreshDashboard();
-        showToast('Recovery confirmed! Case marked RECOVERED.', 'success');
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
     }
   });
 
@@ -769,16 +511,14 @@ function wireEvents() {
 function connectNotificationStream() {
   const evtSource = new EventSource('/api/notifications/stream');
   evtSource.addEventListener('notification', (ev) => {
-    const note = JSON.parse(ev.data);
-    state.notifications.unshift(note);
+    state.notifications.unshift(JSON.parse(ev.data));
     updateCountsAndStatus();
-    renderNotifications();
+    renderNotifications(state, el);
   });
   evtSource.addEventListener('trace', (ev) => {
-    const trace = JSON.parse(ev.data);
-    state.traces.unshift(trace);
+    state.traces.unshift(JSON.parse(ev.data));
     updateCountsAndStatus();
-    renderTraces();
+    renderTraces(state, el);
   });
 }
 
