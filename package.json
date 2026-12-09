@@ -1,0 +1,20 @@
+{
+  "name": "lost-found-detective",
+  "version": "1.0.0",
+  "description": "AI-powered Lost & Found Detective platform using Google Gemini multimodal agents and Cloud Run.",
+  "main": "src/index.js",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}

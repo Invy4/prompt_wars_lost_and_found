@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lost &amp; Found Detective — Multimodal Agentic Recovery</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-badge" aria-hidden="true">AI</span>
+        <div>
+          <h1>Lost &amp; Found Detective</h1>
+          <p class="subtitle">Multimodal Gemini Matching · Privacy-Shielded Verification · Agentic Recovery</p>
+        </div>
+      </div>
+
+      <nav class="header-actions" aria-label="Workspace controls">
+        <span id="gemini-status-pill" class="status-pill" aria-live="polite">Checking AI mode…</span>
+        <button type="button" id="btn-run-demo-match" class="btn btn-primary">Run Demo Match</button>
+        <button type="button" id="btn-reset-demo" class="btn btn-secondary">Reset Demo</button>
+        <button type="button" id="btn-open-settings" class="btn btn-ghost" aria-haspopup="dialog">AI Key</button>
+      </nav>
+    </div>
+  </header>
+
+  <div id="live-toast" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <main id="main-content" class="container layout-grid">
+    <section class="panel report-panel" aria-labelledby="report-heading">
+      <div class="panel-head">
+        <h2 id="report-heading">1. Report Lost or Found Item</h2>
+        <p class="muted">Vision Intake extracts tags while keeping sensitive traits hidden for verification.</p>
+      </div>
+
+      <form id="report-form" class="report-form" novalidate>
+        <fieldset class="type-toggle">
+          <legend class="sr-only">Report type</legend>
+          <label class="radio-card">
+            <input type="radio" name="type" value="lost" checked>
+            <span>I Lost Something</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="type" value="found">
+            <span>I Found Something</span>
+          </label>
+        </fieldset>
+
+        <div class="field">
+          <label for="item-title">Item Title</label>
+          <input id="item-title" name="title" type="text" required minlength="3" maxlength="100"
+            placeholder="e.g., Navy Sony Earbuds Case">
+        </div>
+
+        <div class="field">
+          <label for="item-description">Visual &amp; Context Description</label>
+          <textarea id="item-description" name="description" rows="3" required minlength="5" maxlength="600"
+            placeholder="Color, brand, scratches, contents, or distinguishing cues"></textarea>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="item-location">Location Name</label>
+            <input id="item-location" name="locationName" type="text" required
+              placeholder="e.g., NIAT Library 2nd Floor" value="NIAT Campus Central Block">
+          </div>
+          <div class="field">
+            <label for="item-preset">Quick Campus Pin</label>
+            <select id="item-preset" aria-label="Quick campus location preset">
+              <option value="17.4435,78.3772,NIAT Library 2nd Floor">NIAT Library (17.4435, 78.3772)</option>
+              <option value="17.4451,78.3790,Aurora Auditorium">Aurora Auditorium (17.4451, 78.3790)</option>
+              <option value="17.4422,78.3765,Campus Cafeteria">Campus Cafeteria (17.4422, 78.3765)</option>
+              <option value="17.4440,78.3780,Main Innovation Lab">Innovation Lab (17.4440, 78.3780)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="item-lat">Latitude</label>
+            <input id="item-lat" name="lat" type="number" step="0.0001" required value="17.4435">
+          </div>
+          <div class="field">
+            <label for="item-lng">Longitude</label>
+            <input id="item-lng" name="lng" type="number" step="0.0001" required value="78.3772">
+          </div>
+          <div class="field">
+            <label for="item-time">Date &amp; Time</label>
+            <input id="item-time" name="eventTime" type="datetime-local" required>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="item-reporter">Your Name</label>
+            <input id="item-reporter" name="reporterName" type="text" maxlength="60" placeholder="e.g., Alex P.">
+          </div>
+          <div class="field">
+            <label for="item-secret">Confidential Trait (Hidden from Public)</label>
+            <input id="item-secret" name="secretHint" type="text" maxlength="240"
+              placeholder="e.g., Star sticker on lid / initials inside">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="item-photo">Item Photo (PNG, JPEG, WEBP — max 4 MB)</label>
+          <div class="upload-actions">
+            <input id="item-photo" type="file" accept="image/png,image/jpeg,image/webp">
+            <button type="button" id="btn-open-camera" class="btn btn-secondary">Use Webcam</button>
+          </div>
+          <div id="photo-preview-wrap" class="photo-preview-wrap" hidden>
+            <img id="photo-preview" alt="Selected item preview">
+            <button type="button" id="btn-clear-photo" class="btn btn-ghost">Remove Photo</button>
+          </div>
+        </div>
+
+        <button type="submit" id="btn-submit-report" class="btn btn-primary btn-full">
+          Submit &amp; Run Autonomous Match
+        </button>
+      </form>
+    </section>
+
+    <section class="panel feed-panel" aria-labelledby="workspace-heading">
+      <div class="panel-head row-between">
+        <div>
+          <h2 id="workspace-heading">2. Detective Workspace</h2>
+          <p class="muted">Review matches, verify ownership challenges, and manage claim passes.</p>
+        </div>
+        <div class="search-wrap">
+          <label for="search-items" class="sr-only">Search items</label>
+          <input id="search-items" type="search" placeholder="Filter items or tags…">
+        </div>
+      </div>
+
+      <div class="tablist" role="tablist" aria-label="Workspace views">
+        <button type="button" role="tab" id="tab-matches" aria-selected="true" aria-controls="panel-matches" class="tab-btn active">
+          Autonomous Matches <span id="badge-matches" class="count-badge">0</span>
+        </button>
+        <button type="button" role="tab" id="tab-items" aria-selected="false" aria-controls="panel-items" class="tab-btn">
+          Lost &amp; Found Feed <span id="badge-items" class="count-badge">0</span>
+        </button>
+        <button type="button" role="tab" id="tab-notifications" aria-selected="false" aria-controls="panel-notifications" class="tab-btn">
+          Notifications <span id="badge-notifications" class="count-badge">0</span>
+        </button>
+      </div>
+
+      <div id="panel-matches" role="tabpanel" aria-labelledby="tab-matches" class="tab-panel"></div>
+      <div id="panel-items" role="tabpanel" aria-labelledby="tab-items" class="tab-panel" hidden></div>
+      <div id="panel-notifications" role="tabpanel" aria-labelledby="tab-notifications" class="tab-panel" hidden></div>
+    </section>
+
+    <aside class="panel trace-panel" aria-labelledby="trace-heading">
+      <div class="panel-head">
+        <h2 id="trace-heading">3. Live Agent Trace</h2>
+        <p class="muted">Real-time multi-agent decision log streamed via Server-Sent Events.</p>
+      </div>
+      <ol id="trace-list" class="trace-list" aria-live="polite"></ol>
+    </aside>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <p>Built for PromptWars × NIAT_Aurora · Powered by Google Cloud Run &amp; Gemini Multimodal Agents</p>
+    </div>
+  </footer>
+
+  <!-- Ownership Verification & Claim Pass Dialog -->
+  <dialog id="verify-dialog" class="modal" aria-labelledby="verify-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="verify-title">Ownership Verification Challenge</h2>
+        <button type="button" id="btn-close-verify" class="btn btn-ghost" aria-label="Close verification dialog">Close</button>
+      </div>
+      <div id="verify-body"></div>
+    </div>
+  </dialog>
+
+  <!-- Webcam Capture Dialog -->
+  <dialog id="camera-dialog" class="modal" aria-labelledby="camera-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="camera-title">Capture Item Photo</h2>
+        <button type="button" id="btn-close-camera" class="btn btn-ghost">Close</button>
+      </div>
+      <video id="camera-video" autoplay playsinline class="camera-video"></video>
+      <canvas id="camera-canvas" hidden></canvas>
+      <div class="modal-actions">
+        <button type="button" id="btn-snap-photo" class="btn btn-primary">Capture Frame</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Optional Runtime Gemini API Key Dialog -->
+  <dialog id="settings-dialog" class="modal" aria-labelledby="settings-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="settings-title">Gemini API Key (Optional Override)</h2>
+        <button type="button" id="btn-close-settings" class="btn btn-ghost">Close</button>
+      </div>
+      <p class="muted">
+        If the server already has <code>GEMINI_API_KEY</code> configured, leave this blank. Otherwise paste a free Google AI Studio key for live multimodal inference (stored only in your browser session).
+      </p>
+      <div class="field">
+        <label for="session-api-key">Session Gemini API Key</label>
+        <input id="session-api-key" type="password" autocomplete="off" placeholder="AIza...">
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btn-save-key" class="btn btn-primary">Save in Session</button>
+        <button type="button" id="btn-clear-key" class="btn btn-secondary">Clear Key</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
